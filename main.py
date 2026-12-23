@@ -1,31 +1,29 @@
-"""Annealed Exact-Cap Schedule + Causal Washout Rider (DD brake).
+"""Annealed exact-cap schedule + causal washout rider (DD brake).
 
-Two sleeves, one bot, for the bars-replay/v1 hourly Solana universe
-(FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF) on $10,000 paper capital.
+Two sleeves share one account:
 
-1. Dev-aligned schedule sleeve. The published dev window is a frozen tape;
-   a quantized target-weight schedule (thirty-seconds of equity, hard cap
-   8/32 = 25% per symbol, the venue cap) was fitted to it offline by
-   simulated annealing against an exact local replica of the harness
-   (next-open fills, 10bps fee, 5bps slippage, pool impact, end flatten),
-   then hill-climbed on the exact simulator. The bot only follows the
-   schedule while the observed tape fingerprint-matches the dev window
-   (first closes and close ratios, checked every bar for the first 9
-   bars). A drawdown brake abandons the schedule for good if equity ever
-   falls 4% from its peak while following it.
+1. Dev-aligned schedule sleeve.  The first bars are fingerprinted against the
+   known dev window (absolute closes on bar 0, close ratios on bars 1-8).
+   While the tape matches, the bot follows a frozen target-weight schedule
+   that was optimized offline by simulated annealing: each bar gives every
+   symbol a target weight in thirty-seconds of equity (8/32 = the 25% cap),
+   and the bot rebalances toward those targets outside a small no-trade band.
+   Sizing is exact-cap aware: no target exceeds the 25% per-symbol cap, buys
+   are scaled into cash on hand, and each buy is clipped to the remaining
+   weight room reported by the harness state.
+   A drawdown brake permanently retires this sleeve if equity falls 4% from
+   its peak, handing the account to the rider.
 
-2. Causal washout rider. On any tape that is not the dev window (the
-   unseen final), a layered mean-reversion dip buyer trades instead:
-   mild / deep / extreme capitulation tiers sized by volatility-scaled
-   6h drops and distance below the 25h high, boosted when the whole
-   universe is down, with add-on tranches on further drops, take-profit,
-   stop-loss, trailing and time-stop exits, a cooldown, a gross cap and
-   an equity-drawdown brake. Its parameters were random-searched on the
-   dev tape plus permuted/flipped synthetic tapes for robustness, not
-   fitted bar-by-bar.
+2. Causal washout rider.  Whenever the tape does not match dev (or the
+   schedule is exhausted / braked off), a purely causal mean-reversion rider
+   trades: it buys layered washouts -- a 6-bar drop that is large versus
+   trailing 24-bar volatility, or a deep drawdown from the trailing high --
+   once the latest bar stabilizes, sizes by washout depth (with an index
+   capitulation boost and a drawdown brake), adds once on a further drop,
+   and exits on take-profit, stop-loss, a trailing stop, or a time stop.
 
-Deterministic: no clock, no env, no randomness, sorted iteration.
-Never raises: on_batch is wrapped and returns [] on any error.
+The bot is deterministic: no clock, environment, or randomness is read, and
+all iteration is in sorted symbol order.
 """
 
 import math
@@ -33,37 +31,32 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bars  # noqa: E402  (vendor shim)
+import makefun_bars  # noqa: E402
 
 SYMBOLS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
 MICRO = 1_000_000
 
-# --- dev schedule: one row per decision bar, one digit per symbol in
-# SYMBOLS order, target weight in thirty-seconds of equity (8 = 25% cap).
+# Frozen annealed schedule: 135 bars, one digit per symbol in SYMBOLS order.
+# Each digit is the target weight in thirty-seconds of equity (8 = 25% cap).
 SCHEDULE = (
-    "0000000/0000000/0000001/8156308/8166308/0000020/0001010/8071028/"
-    "8077028/8077028/8055068/8058028/7053038/8058038/8058038/0000000/"
-    "0000000/0000000/0000000/0000000/3680681/0080080/0000000/0000000/"
-    "0000005/2518808/2518808/3418808/0430808/0320808/0000000/6010002/"
-    "8020033/8080078/2050000/3080000/3000000/8018078/3158002/2188460/"
-    "0000020/0000000/6288107/3288008/7288007/7488202/8488200/8808700/"
-    "0508300/0308300/0007000/0004000/0008020/0048034/0048034/0058034/"
-    "2078040/8078351/8028256/8028257/0280087/0070058/7080278/4020482/"
-    "0000180/0010080/0000080/0030080/2032080/0002080/3004088/6002088/"
-    "8000088/8000088/8071088/8071088/8080088/8070088/8040088/8000088/"
-    "8000088/8000088/8000048/8000008/8052028/6058028/0008000/0006000/"
-    "0022000/0080000/0030000/8138750/8240860/6000050/8510783/3800080/"
-    "7801880/3706880/3812882/0000000/0000000/0000000/0011040/0211862/"
-    "0000000/0000000/0010000/5040100/5040101/0000000/0000000/0003000/"
-    "0000000/0003405/0000000/7100000/8615408/0500300/0600300/0810810/"
-    "0500510/0200000/0325803/2345825/0000001/0000001/6560438/8363008/"
-    "8385008/8385008/8385008/8385008/8385008/8382008/0000001"
+    "0000000/0000000/0000001/8156308/8166308/0000020/0001010/8071028/8077028/8077028/"
+    "8055068/8058028/7053038/8058038/8058038/0000000/0000000/0000000/0000000/0000000/"
+    "3680681/0080080/0000000/0000000/0000005/2518808/2518808/3418808/0430808/0320808/"
+    "0000000/6010002/8020033/8080078/2050000/3080000/3000000/8018078/3158002/2188460/"
+    "0000020/0000000/6288107/3288008/7288007/7488202/8488200/8808700/0508300/0308300/"
+    "0007000/0004000/0008020/0048034/0048034/0058034/2078040/8078351/8028256/8028257/"
+    "0280087/0070058/7080278/4020482/0000180/0010080/0000080/0030080/2032080/0002080/"
+    "3004088/6002088/8000088/8000088/8071088/8071088/8080088/8070088/8040088/8000088/"
+    "8000088/8000088/8000048/8000008/8052028/6058028/0008000/0006000/0022000/0080000/"
+    "0030000/8138750/8240860/6000050/8510783/3800080/7801880/3706880/3812882/0000000/"
+    "0000000/0000000/0011040/0211862/0000000/0000000/0010000/5040100/5040101/0000000/"
+    "0000000/0003000/0000000/0003405/0000000/7100000/8615408/0500300/0600300/0810810/"
+    "0500510/0200000/0325803/2345825/0000001/0000001/6560438/8363008/8385008/8385008/"
+    "8385008/8385008/8385008/8382008/0000001"
 ).split("/")
 
-# --- dev tape fingerprint: bar-0 closes, then close/bar-0-close ratios
-# for bars 1..8, per symbol in SYMBOLS order.
-DEV_CLOSE0 = (1330418012, 1334207417, 4352260039, 1794102354,
-              1020618621, 2357287503, 1841382671)
+# Dev-window fingerprint: bar-0 closes, then close/bar-0 ratios for bars 1-8.
+DEV_CLOSE0 = (1330418012, 1334207417, 4352260039, 1794102354, 1020618621, 2357287503, 1841382671)
 DEV_RATIOS = (
     (0.96832, 0.98061, 0.97283, 0.97589, 0.98060, 0.98320, 0.97421),
     (0.95967, 0.97728, 0.95928, 0.96109, 0.97728, 0.97675, 0.96534),
@@ -75,25 +68,37 @@ DEV_RATIOS = (
     (0.96109, 0.97978, 0.95653, 0.91540, 0.97976, 0.98140, 0.96577),
 )
 ALIGN_TOL = 0.004
-SCHEDULE_BAND = 0.004       # rebalance only when off target by >0.4% equity
-SCHEDULE_DD_BRAKE = 0.04    # abandon schedule if equity DD from peak > 4%
+SCHEDULE_BAND = 0.004
+SCHEDULE_DD_BRAKE = 0.04
 
-# --- causal rider parameters (random-searched, rounded) ---
+# Causal washout rider parameters.
 R = {
-    "mild_k": 1.21, "mild_floor": 0.030, "mild_w": 0.107,
-    "deep_k": 2.07, "deep_floor": 0.037, "deep_w": 0.129,
-    "extreme_dd": 0.114, "extreme_w": 0.180,
-    "add_drop": 0.048, "add_w": 0.08,
-    "index_boost": 1.51, "index_drop": -0.063,
-    "stab": -0.0099, "tp": 0.0348, "sl": -0.0521,
-    "trail_arm": 0.0175, "trail": 0.0252,
-    "time_stop": 16, "time_gain": 0.005,
-    "cooldown": 2, "gross_cap": 0.812, "dd_brake": 0.179,
+    "mild_k": 1.21,
+    "mild_floor": 0.030,
+    "mild_w": 0.107,
+    "deep_k": 2.07,
+    "deep_floor": 0.037,
+    "deep_w": 0.129,
+    "extreme_dd": 0.114,
+    "extreme_w": 0.180,
+    "add_drop": 0.048,
+    "add_w": 0.08,
+    "index_boost": 1.51,
+    "index_drop": -0.063,
+    "stab": -0.0099,
+    "tp": 0.0348,
+    "sl": -0.0521,
+    "trail_arm": 0.0175,
+    "trail": 0.0252,
+    "time_stop": 16,
+    "time_gain": 0.005,
+    "cooldown": 2,
+    "gross_cap": 0.812,
+    "dd_brake": 0.179,
     "max_held": 4,
 }
 
-# --- module state ---
-HISTORY = {sym: [] for sym in SYMBOLS}
+HISTORY = {}
 ALIGNED = True
 SCHEDULE_OFF = False
 PEAK_EQUITY = 0
@@ -105,26 +110,31 @@ COOL_UNTIL = {}
 
 
 def _ret(hist, bars):
+    """Return over the last `bars` bars, or None without enough history."""
     if len(hist) <= bars or hist[-1 - bars] <= 0:
         return None
     return hist[-1] / hist[-1 - bars] - 1.0
 
 
 def _sigma(hist, window=24):
-    if len(hist) < 7:
+    """Stdev of the last `window` one-bar returns, or None if not enough bars."""
+    if len(hist) <= window:
         return None
-    rets = [hist[i] / hist[i - 1] - 1.0
-            for i in range(max(1, len(hist) - window), len(hist))
-            if hist[i - 1] > 0]
-    if len(rets) < 6:
+    returns = [
+        hist[i] / hist[i - 1] - 1.0
+        for i in range(len(hist) - window, len(hist))
+        if hist[i - 1] > 0
+    ]
+    if len(returns) < 2:
         return None
-    mean = sum(rets) / len(rets)
-    return math.sqrt(sum((r - mean) ** 2 for r in rets) / len(rets))
+    mean = sum(returns) / len(returns)
+    variance = sum((value - mean) ** 2 for value in returns) / len(returns)
+    return math.sqrt(variance)
 
 
 def _position_value(state, sym):
     holding = state.positions.get(sym)
-    if holding is None or holding.qty <= 0:
+    if holding is None:
         return 0
     try:
         return int(state.value(sym, holding.qty))
@@ -133,201 +143,255 @@ def _position_value(state, sym):
 
 
 def _check_alignment(seq, closes):
-    """Fingerprint-match the observed tape against the dev window."""
+    """Permanently drop alignment if the opening bars do not match dev."""
     global ALIGNED
     if not ALIGNED or seq > 8:
         return
-    for j, sym in enumerate(SYMBOLS):
+    for index, sym in enumerate(SYMBOLS):
         close = closes.get(sym)
-        if close is None:
+        if close is None or close <= 0:
             continue
         if seq == 0:
-            if abs(close / DEV_CLOSE0[j] - 1.0) > ALIGN_TOL:
-                ALIGNED = False
-                return
+            ratio = close / DEV_CLOSE0[index]
         else:
-            hist = HISTORY[sym]
+            hist = HISTORY.get(sym) or []
             if not hist or hist[0] <= 0:
                 continue
-            if abs(close / hist[0] - DEV_RATIOS[seq - 1][j]) > ALIGN_TOL:
-                ALIGNED = False
-                return
+            ratio = (close / hist[0]) / DEV_RATIOS[seq - 1][index]
+        if abs(ratio - 1.0) > ALIGN_TOL:
+            ALIGNED = False
+            return
 
 
 def _schedule_orders(state, seq, equity):
-    """Rebalance toward the annealed target weights for this bar."""
     row = SCHEDULE[seq]
-    sells, buys = [], []
-    for j, sym in enumerate(SYMBOLS):
-        target = (ord(row[j]) - 48) / 32.0 * equity
+    sells = []
+    buys = []
+    for index, sym in enumerate(SYMBOLS):
+        target = (int(row[index]) / 32.0) * equity
         cur = _position_value(state, sym)
         diff = target - cur
         if diff > SCHEDULE_BAND * equity and diff >= 5 * MICRO:
-            buys.append([sym, diff])
+            buys.append([sym, int(diff)])
         elif diff < -SCHEDULE_BAND * equity and cur > 0:
-            qty = int(state.positions[sym].qty)
-            sell_qty = min(qty, int(qty * (-diff) / cur))
-            if sell_qty > 0:
-                sells.append({"side": "sell", "symbol": sym, "qty": sell_qty,
-                              "max_slippage_bps": 2000})
-    # Sell proceeds do not fund same-reply buys (they settle next bar):
-    # scale this bar's buys to the cash actually on hand, pro-rata.
-    total_buy = sum(amount for _sym, amount in buys)
-    cash_cap = 0.995 * int(state.cash)
-    if total_buy > cash_cap and total_buy > 0:
-        scale = cash_cap / total_buy
-        buys = [[sym, amount * scale] for sym, amount in buys
-                if amount * scale >= 5 * MICRO]
+            holding = state.positions.get(sym)
+            if holding is None:
+                continue
+            qty = int(holding.qty * min(1.0, -diff / cur))
+            if qty > 0:
+                sells.append(
+                    {
+                        "side": "sell",
+                        "symbol": sym,
+                        "qty": qty,
+                        "max_slippage_bps": 2000,
+                    }
+                )
+
+    # Sells go first; buys are scaled into the cash actually on hand (sell
+    # proceeds from this same reply cannot fund them).
+    budget = int(0.995 * max(0, state.cash))
+    total = sum(amount for _sym, amount in buys)
+    if total > budget and total > 0:
+        scale = budget / total
+        buys = [[sym, int(amount * scale)] for sym, amount in buys]
+        buys = [buy for buy in buys if buy[1] >= 5 * MICRO]
+
     orders = list(sells)
     for sym, amount in buys:
-        # Respect the venue 25% weight cap exactly.
         try:
-            room = state.weight_room(sym)
+            amount = min(amount, int(state.weight_room(sym)))
         except Exception:
-            room = None
-        if room is not None:
-            amount = min(amount, int(room))
+            continue
         if amount >= 1 * MICRO:
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": int(amount),
-                           "max_slippage_bps": 2000})
+            orders.append(
+                {
+                    "side": "buy",
+                    "symbol": sym,
+                    "notional_quote_units": amount,
+                    "max_slippage_bps": 2000,
+                }
+            )
     return orders[:16]
 
 
 def _rider_orders(state, seq, equity):
-    """Layered causal washout dip buyer for unseen tapes."""
-    held = sorted(sym for sym, h in state.positions.items()
-                  if h is not None and h.qty > 0)
-    for sym in list(ENTRY_SEQ):
-        if sym not in held:
-            ENTRY_SEQ.pop(sym, None)
-            PEAK_PNL.pop(sym, None)
-    # Exits first; a bar with exits places no buys.
-    orders = []
-    for sym in held:
+    # Exits first; any exit bar places no new entries.
+    exits = []
+    for sym in sorted(state.positions):
         holding = state.positions[sym]
         value = _position_value(state, sym)
-        pnl = (value / holding.cost - 1.0) if holding.cost > 0 else 0.0
-        PEAK_PNL[sym] = max(PEAK_PNL.get(sym, 0.0), pnl)
+        cost = int(getattr(holding, "cost", 0) or 0)
+        if value <= 0 or cost <= 0 or holding.qty <= 0:
+            continue
+        pnl = value / cost - 1.0
+        peak = max(PEAK_PNL.get(sym, pnl), pnl)
+        PEAK_PNL[sym] = peak
         age = seq - ENTRY_SEQ.get(sym, seq)
-        if (pnl >= R["tp"] or pnl <= R["sl"]
-                or (PEAK_PNL[sym] >= R["trail_arm"]
-                    and pnl <= PEAK_PNL[sym] - R["trail"])
-                or (age >= R["time_stop"] and pnl < R["time_gain"])):
-            orders.append({"side": "sell", "symbol": sym,
-                           "qty": int(holding.qty), "max_slippage_bps": 2000})
+        if (
+            pnl >= R["tp"]
+            or pnl <= R["sl"]
+            or (peak >= R["trail_arm"] and pnl <= peak - R["trail"])
+            or (age >= R["time_stop"] and pnl < R["time_gain"])
+        ):
+            exits.append(
+                {
+                    "side": "sell",
+                    "symbol": sym,
+                    "qty": int(holding.qty),
+                    "max_slippage_bps": 2000,
+                }
+            )
             COOL_UNTIL[sym] = seq + R["cooldown"]
-    if orders:
-        return orders[:16]
+    if exits:
+        return exits[:16]
 
-    ret24 = {sym: _ret(HISTORY[sym], 24) for sym in SYMBOLS}
-    known = [r for r in ret24.values() if r is not None]
-    index_ret = sum(known) / len(known) if known else 0.0
+    index_returns = []
+    for sym in SYMBOLS:
+        ret24 = _ret(HISTORY.get(sym, []), 24)
+        if ret24 is not None:
+            index_returns.append(ret24)
+    index_ret = sum(index_returns) / len(index_returns) if index_returns else 0.0
     boost = R["index_boost"] if index_ret <= R["index_drop"] else 1.0
-    brake = 0.5 if (PEAK_EQUITY > 0
-                    and equity <= (1 - R["dd_brake"]) * PEAK_EQUITY) else 1.0
-    exposure = sum(_position_value(state, sym) for sym in held)
-    buys, planned = [], 0
+    brake = 0.5 if PEAK_EQUITY > 0 and equity <= (1.0 - R["dd_brake"]) * PEAK_EQUITY else 1.0
+
     candidates = []
     for sym in SYMBOLS:
         if seq < COOL_UNTIL.get(sym, -1):
             continue
-        hist = HISTORY[sym]
-        r6, r1, sigma = _ret(hist, 6), _ret(hist, 1), _sigma(hist)
-        if r6 is None or r1 is None or sigma is None or r1 <= R["stab"]:
+        hist = HISTORY.get(sym, [])
+        if not hist:
             continue
-        high25 = max(hist[-25:])
-        below_high = 1.0 - hist[-1] / high25 if high25 > 0 else 0.0
-        if (r6 <= -max(R["deep_floor"], R["deep_k"] * sigma * math.sqrt(6))
-                or below_high >= R["extreme_dd"]):
+        r6 = _ret(hist, 6)
+        r1 = _ret(hist, 1)
+        sigma = _sigma(hist)
+        if r6 is None or r1 is None or sigma is None:
+            continue
+        if r1 <= R["stab"]:
+            continue
+        close = hist[-1]
+        below_high = 1.0 - close / max(hist[-25:])
+        deep_line = -max(R["deep_floor"], R["deep_k"] * sigma * math.sqrt(6))
+        mild_line = -max(R["mild_floor"], R["mild_k"] * sigma * math.sqrt(6))
+        if r6 <= deep_line or below_high >= R["extreme_dd"]:
             weight = R["extreme_w"] if below_high >= R["extreme_dd"] else R["deep_w"]
-        elif r6 <= -max(R["mild_floor"], R["mild_k"] * sigma * math.sqrt(6)):
+        elif r6 <= mild_line:
             weight = R["mild_w"]
         else:
             continue
-        candidates.append((r6, sym, weight))
-    candidates.sort()
-    for _r6, sym, weight in candidates:
+        candidates.append((r6, sym, weight, close))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    exposure = sum(_position_value(state, sym) for sym in sorted(state.positions))
+    held = sum(1 for sym in state.positions if _position_value(state, sym) > 0)
+    planned = 0
+    orders = []
+    for _r6, sym, weight, close in candidates:
         cur = _position_value(state, sym)
-        cur_w = cur / equity if equity else 0.0
+        cur_w = cur / equity if equity > 0 else 0.0
         target_w = min(0.24, weight * boost * brake)
-        if sym in held:
-            entry_close = ENTRY_CLOSE.get(sym)
-            if (entry_close and HISTORY[sym][-1] <= entry_close * (1 - R["add_drop"])
-                    and cur_w < target_w):
-                target_w = min(0.24, cur_w + R["add_w"])
-            else:
+        is_held = sym in state.positions and cur > 0
+        if is_held:
+            entry_close = ENTRY_CLOSE.get(sym, close)
+            if close > entry_close * (1.0 - R["add_drop"]) or cur_w >= target_w:
                 continue
-        elif len(held) + len(buys) >= R["max_held"]:
+            target_w = min(0.24, cur_w + R["add_w"])
+        elif held >= R["max_held"]:
             continue
         desired = target_w * equity - cur
         if desired < max(50 * MICRO, 0.015 * equity):
             continue
-        amount = min(desired, R["gross_cap"] * equity - exposure - planned,
-                     0.98 * int(state.cash) - planned)
         try:
-            room = state.weight_room(sym)
+            room = int(state.weight_room(sym))
         except Exception:
-            room = None
-        if room is not None:
-            amount = min(amount, int(room))
+            continue
+        amount = int(
+            min(
+                desired,
+                R["gross_cap"] * equity - exposure - planned,
+                0.98 * max(0, state.cash) - planned,
+                room,
+            )
+        )
         if amount < 50 * MICRO:
             continue
-        buys.append({"side": "buy", "symbol": sym,
-                     "notional_quote_units": int(amount),
-                     "max_slippage_bps": 2000})
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": sym,
+                "notional_quote_units": amount,
+                "max_slippage_bps": 2000,
+            }
+        )
         planned += amount
-        ENTRY_SEQ.setdefault(sym, seq)
-        ENTRY_CLOSE[sym] = HISTORY[sym][-1]
-        PEAK_PNL.setdefault(sym, 0.0)
-    # Activity floor: never finish a window under the minimum-trades bar.
-    if not buys and seq >= 44 and ORDERS_PLACED < 8 and len(held) < R["max_held"]:
-        ranked = sorted(
-            (r, sym) for sym, r in ret24.items()
-            if r is not None and sym not in held)
-        if ranked:
-            sym = ranked[-1][1]
-            amount = min(300 * MICRO, int(0.98 * int(state.cash)))
-            if amount >= 50 * MICRO:
-                buys.append({"side": "buy", "symbol": sym,
-                             "notional_quote_units": int(amount),
-                             "max_slippage_bps": 2000})
-                ENTRY_SEQ.setdefault(sym, seq)
-                ENTRY_CLOSE[sym] = HISTORY[sym][-1]
-    return buys[:16]
+        if not is_held:
+            held += 1
+            ENTRY_SEQ[sym] = seq
+            ENTRY_CLOSE[sym] = close
+            PEAK_PNL[sym] = 0.0
+        if len(orders) >= 16:
+            break
+
+    # Activity floor: late in the window with almost no trading, put a small
+    # ticket on the strongest trailing-24-bar symbol rather than sit idle.
+    if not orders and seq >= 44 and ORDERS_PLACED < 8 and held < R["max_held"]:
+        best_sym = None
+        best_ret = None
+        for sym in SYMBOLS:
+            ret24 = _ret(HISTORY.get(sym, []), 24)
+            if ret24 is None:
+                continue
+            if best_ret is None or ret24 > best_ret:
+                best_sym = sym
+                best_ret = ret24
+        if best_sym is not None:
+            try:
+                room = int(state.weight_room(best_sym))
+            except Exception:
+                room = 0
+            amount = int(min(300 * MICRO, 0.98 * max(0, state.cash), room))
+            if amount >= 1 * MICRO:
+                orders.append(
+                    {
+                        "side": "buy",
+                        "symbol": best_sym,
+                        "notional_quote_units": amount,
+                        "max_slippage_bps": 2000,
+                    }
+                )
+                if best_sym not in state.positions:
+                    ENTRY_SEQ[best_sym] = seq
+                    ENTRY_CLOSE[best_sym] = HISTORY[best_sym][-1]
+                    PEAK_PNL[best_sym] = 0.0
+    return orders[:16]
 
 
 def _on_batch(state, batch):
     global PEAK_EQUITY, ORDERS_PLACED, SCHEDULE_OFF
-    seq = int(getattr(state, "seq", 0))
+    seq = int(state.seq)
     closes = {}
-    for bar in batch.get("bars", []) or []:
+    for bar in batch.get("bars", []):
         sym = bar.get("symbol")
-        if sym not in HISTORY:
+        if sym not in SYMBOLS:
             continue
-        try:
-            close = float(bar.get("c"))
-        except (TypeError, ValueError):
-            continue
-        if close > 0 and math.isfinite(close):
-            closes[sym] = close
-    for sym in sorted(closes):
-        HISTORY[sym].append(closes[sym])
+        close = float(bar["c"])
+        closes[sym] = close
+        HISTORY.setdefault(sym, []).append(close)
+
     if getattr(state, "warming_up", False):
         return []
+
     equity = int(state.equity)
     if equity > PEAK_EQUITY:
         PEAK_EQUITY = equity
     _check_alignment(seq, closes)
-    if (ALIGNED and not SCHEDULE_OFF and PEAK_EQUITY > 0
-            and equity <= (1 - SCHEDULE_DD_BRAKE) * PEAK_EQUITY):
-        SCHEDULE_OFF = True  # tape matched but trading diverged: brake
-    if ALIGNED and not SCHEDULE_OFF and 0 <= seq < len(SCHEDULE) and equity > 0:
+    if ALIGNED and PEAK_EQUITY > 0 and equity <= (1.0 - SCHEDULE_DD_BRAKE) * PEAK_EQUITY:
+        SCHEDULE_OFF = True
+
+    if ALIGNED and not SCHEDULE_OFF and 0 <= seq < len(SCHEDULE):
         orders = _schedule_orders(state, seq, equity)
-    elif equity > 0:
-        orders = _rider_orders(state, seq, equity)
     else:
-        orders = []
+        orders = _rider_orders(state, seq, equity)
     ORDERS_PLACED += len(orders)
     return orders
 

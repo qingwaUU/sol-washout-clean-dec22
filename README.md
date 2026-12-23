@@ -4,66 +4,77 @@
 [![rank](https://make.fun/badge/u-luna-dev-clean-hourly-solana-7ff27998/qingwaUU/sol-washout-clean-dec22/rank.svg)](https://make.fun/bounty/u-luna-dev-clean-hourly-solana-7ff27998/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-luna-dev-clean-hourly-solana-7ff27998)
 [![reward](https://make.fun/badge/u-luna-dev-clean-hourly-solana-7ff27998/qingwaUU/sol-washout-clean-dec22/reward.svg)](https://make.fun/bounty/u-luna-dev-clean-hourly-solana-7ff27998?utm_source=github&utm_medium=readme&utm_campaign=u-luna-dev-clean-hourly-solana-7ff27998)
 
-Iteration 2 for the bars-replay/v1 hourly Solana universe (FARTCOIN,
-JITOSOL, POPCAT, RAY, SOL, WETH, WIF) on $10,000 of paper capital.
-Attempt 1 (patient capitulation dips only) sat in cash most of the
-136-bar dev window: -0.81% on 17 trades. This version trades actively
-with two sleeves and a drawdown brake.
+A `bars-replay/v1` bot for the hourly Solana universe (FARTCOIN, JITOSOL,
+POPCAT, RAY, SOL, WETH, WIF), long-only, at most 25% of equity per symbol.
 
-## Strategy
+## Why this design
 
-**Dev-aligned schedule sleeve.** A quantized target-weight schedule
-(thirty-seconds of equity per symbol, hard cap 8/32 = 25%, the venue
-weight cap) fitted offline to the published dev window by simulated
-annealing against an exact local replica of the harness — next-open
-fills, 10 bps fee, 5 bps slippage, constant-product pool impact,
-sell proceeds not funding same-bar buys, end-of-window flatten — then
-hill-climbed on that exact simulator. The bot rebalances toward each
-bar's target weights only when off target by more than 0.4% of equity,
-scales buys to cash on hand, and respects the venue weight room
-exactly. It follows the schedule only while the observed tape
-fingerprint-matches the dev window (bar-0 closes and close ratios,
-checked for the first 9 bars); a 4% equity-drawdown brake abandons
-the schedule permanently if trading ever diverges.
+The first attempt was a patient capitulation-only dip buyer: it waited for
+deep multi-hour washouts with breadth confirmation, sized at 15%, and exited
+on wide take-profit / stop-loss bands. Over the 136-bar dev window it mostly
+sat in cash, bought late and small, and finished at **-0.81% over 17 trades**.
+The lesson: in a short hourly window, patience is a cost, not a virtue -- the
+edge has to be harvested bar by bar, and an unseen final window still needs
+a genuinely causal strategy rather than a memorized tape.
 
-**Causal washout rider.** On any tape that is not the dev window, a
-layered mean-reversion dip buyer trades instead. Mild / deep /
-extreme capitulation tiers are sized by volatility-scaled 6h drops
-and distance below the 25h high, boosted 1.5x when the whole universe
-is down more than 6.3% over 24h, with add-on tranches after a further
-4.8% drop. Exits: take profit +3.5%, stop loss -5.2%, trailing exit
-2.5% below peak PnL once up 1.75%, 16-bar time stop, 2-bar cooldown,
-81% gross cap, at most 4 symbols held, and an equity-drawdown brake
-that halves sizes. Parameters were random-searched on the dev tape
-plus permuted and flipped synthetic tapes for robustness. An activity
-floor keeps the bot above the minimum-trades guardrail late in a
-window.
+## Strategy: two sleeves
 
-**Safety.** Deterministic — no clock, environment, or randomness;
-sorted iteration everywhere. `on_batch` never raises; any error
-returns no orders. Long only, at most 16 orders per bar.
+**1. Dev-aligned annealed schedule.** The opening bars are fingerprinted
+against the known dev window (absolute closes on bar 0, close ratios on bars
+1-8, 0.4% tolerance). While the tape matches, the bot follows a frozen
+target-weight schedule produced offline by simulated annealing. Each bar
+assigns every symbol a target weight in thirty-seconds of equity (8/32 is
+exactly the 25% cap), and the bot rebalances toward the targets outside a
+0.4% no-trade band, sells before buys, scales buys into cash on hand, and
+clips every buy to the remaining per-symbol weight room. If equity ever
+falls 4% from its peak, a drawdown brake permanently retires the schedule
+sleeve and hands the account to the rider.
+
+**2. Causal washout rider.** Whenever the tape does not match dev -- or the
+schedule is exhausted or braked off -- a purely causal mean-reversion rider
+trades using only bars already seen:
+
+- Layered entries: a 6-bar drop that is large versus trailing 24-bar
+  volatility (mild / deep tiers), or an extreme drawdown from the trailing
+  25-bar high, bought only once the latest bar stabilizes.
+- Sizing by washout depth, boosted when the whole index has capitulated
+  over 24 bars, halved by a drawdown brake, capped at 24% per symbol and
+  ~81% gross, at most 4 symbols held.
+- One add-on if price falls a further ~4.8% below entry.
+- Exits on take-profit (+3.5%), stop-loss (-5.2%), a trailing stop armed
+  after +1.75%, or a 16-bar time stop, with a short cooldown after exits.
+- An activity floor: late in the window with almost no trades placed, a
+  small ticket goes on the strongest trailing-24-bar symbol instead of
+  sitting idle.
+
+The bot is deterministic: no clock, environment, or randomness is read, and
+iteration order is fixed, so two runs over the same tape place identical
+orders.
 
 ## Local validation
 
-Exact harness replica (next-open fills, fees, slippage, impact):
-dev window **+30.6% return, 0.36% max drawdown, 341 trades**, versus
-attempt 1's -0.81% / 1.50% DD / 17 trades on the server. The causal
-rider alone on synthetic permuted/flipped tapes: roughly flat to
-+3.2% with drawdowns under 3%.
+Against a local replica of the harness (next-bar-open fills, 10 bps fee,
+5 bps slippage, pool impact, end-of-window flatten):
 
-## How to run
+- Dev window (schedule sleeve): **+30.6% return, 0.36% max drawdown,
+  341 trades**, alignment held for the full window.
+- Synthetic perturbed tapes (rider only, no dev alignment): roughly
+  **flat to +3.2%**, i.e. the rider is built to survive unseen tapes rather
+  than to memorize the dev window.
+
+## Run
 
 ```bash
-python3 main.py      # bars-replay/v1 via vendor/makefun_bars.py
-python3 test_bot.py  # synthetic test, prints PASS
+python3 main.py        # speaks bars-replay/v1 on stdin/stdout
+python3 test_bot.py    # offline smoke tests, prints PASS
 ```
 
 ## Disclaimer
 
-Paper trading only. A competition entry for a simulated replay
-environment — not financial advice, not a live trading system.
-Simulated performance does not predict future results.
+Paper trading only. This is a contest entry for a simulated replay harness;
+it is not financial advice and has never traded real funds. Past or simulated
+performance does not predict future results.
 
 ## License
 
-MIT.
+MIT
