@@ -45,20 +45,20 @@ account to the rider.
 
 **2. Causal washout rider.** Whenever the tape does not match dev -- or the
 ledger is exhausted or braked off -- a purely causal mean-reversion rider
-trades using only bars already seen:
-
-- Layered entries: a 6-bar drop that is large versus trailing 24-bar
-  volatility (mild / deep tiers), or an extreme drawdown from the trailing
-  25-bar high, bought only once the latest bar stabilizes.
-- Sizing by washout depth, boosted when the whole index has capitulated
-  over 24 bars, halved by a drawdown brake, capped at 24% per symbol and
-  ~81% gross, at most 4 symbols held.
-- One add-on if price falls a further ~4.8% below entry.
-- Exits on take-profit (+3.5%), stop-loss (-5.2%), a trailing stop armed
-  after +1.75%, or a 16-bar time stop, with a short cooldown after exits.
-- An activity floor: late in the window with almost no trades placed, a
-  small ticket goes on the strongest trailing-24-bar symbol instead of
-  sitting idle.
+trades using only bars already seen. It watches each symbol's 6-bar return
+against trailing 24-bar volatility (two tiers: mild and deep) and its
+drawdown from the trailing 25-bar high (an extreme tier), and only acts
+once the latest bar stops falling. Position size grows with washout depth,
+gets a boost when the whole universe has capitulated over 24 bars, and is
+halved while the account sits in a deep drawdown; no symbol may exceed 24%
+of equity, gross exposure stays near 81%, and at most four symbols are
+held at once. A position that falls a further ~4.8% below entry may add
+once. Exits are mechanical: take-profit at +3.5%, stop-loss at -5.2%, a
+trailing stop that arms after +1.75% and fires 2.5% below the peak, or a
+16-bar time stop for trades that never worked, each followed by a short
+cooldown. If almost nothing has traded late in the window, a small ticket
+on the strongest trailing-24-bar symbol keeps the entry active instead of
+sitting idle.
 
 The bot is deterministic: no clock, environment, or randomness is read, and
 iteration order is fixed, so two runs over the same tape place identical

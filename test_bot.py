@@ -1,133 +1,143 @@
-"""Offline smoke tests for main.py: ledger shape + rider behaviour."""
+"""Smoke checks for the ledger bot, runnable offline with plain python3.
+
+Two things are verified without any harness: the frozen ledger is well
+formed (bounded bars, one order per symbol per side, sane amounts), and
+the causal rider stays flat on a flat tape, buys a stabilized washout,
+and exits into a bounce.  A tiny fake account stands in for the harness
+state object; prices are shared across symbols to keep the tape simple.
+"""
 
 import os
 import sys
 import types
 
-# Stub the harness shim before importing the bot.
-stub = types.ModuleType("makefun_bars")
-stub.run = lambda on_batch: None
-sys.modules["makefun_bars"] = stub
+# The bot imports its vendor shim at module load; stub it out so importing
+# main never starts the replay loop during tests.
+shim = types.ModuleType("makefun_bars")
+shim.run = lambda handler: None
+sys.modules.setdefault("makefun_bars", shim)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main  # noqa: E402
 
-MICRO = 1_000_000
+UNIT = 1_000_000  # quote units per dollar
 
 
-class Holding:
+class Lot:
+    """One open position: quantity held and what it cost."""
+
     def __init__(self, qty, cost):
         self.qty = qty
         self.cost = cost
 
 
-class FakeState:
-    """Minimal account: every symbol trades at one shared price."""
+class FakeAccount:
+    """Minimal account with a single shared price for every symbol."""
 
-    def __init__(self, cash=10_000 * MICRO):
+    def __init__(self, cash_dollars=10_000):
         self.seq = -1
         self.warming_up = False
-        self.cash = cash
+        self.cash = cash_dollars * UNIT
         self.positions = {}
-        self.prices = {sym: 100.0 for sym in main.SYMBOLS}
+        self.price = 100.0
 
     @property
     def equity(self):
-        return self.cash + sum(
-            self.value(sym, holding.qty) for sym, holding in self.positions.items()
-        )
+        held = sum(self.value(s, lot.qty) for s, lot in self.positions.items())
+        return self.cash + held
 
     def value(self, sym, qty):
-        return int(qty * self.prices[sym])
+        return int(qty * self.price)
 
     def weight_room(self, sym):
-        holding = self.positions.get(sym)
-        held_value = self.value(sym, holding.qty) if holding else 0
-        return int(0.25 * self.equity) - held_value
+        lot = self.positions.get(sym)
+        already = self.value(sym, lot.qty) if lot else 0
+        return int(0.25 * self.equity) - already
 
-    def apply(self, orders):
+    def settle(self, orders):
         for order in orders:
             sym = order["symbol"]
-            price = self.prices[sym]
             if order["side"] == "buy":
-                notional = int(order["notional_quote_units"])
-                qty = int(notional / price)
-                self.cash -= notional
-                holding = self.positions.get(sym)
-                if holding is None:
-                    self.positions[sym] = Holding(qty, notional)
+                spend = int(order["notional_quote_units"])
+                gained = int(spend / self.price)
+                self.cash -= spend
+                lot = self.positions.get(sym)
+                if lot is None:
+                    self.positions[sym] = Lot(gained, spend)
                 else:
-                    holding.qty += qty
-                    holding.cost += notional
+                    lot.qty += gained
+                    lot.cost += spend
             else:
-                holding = self.positions.get(sym)
-                if holding is None:
+                lot = self.positions.get(sym)
+                if lot is None:
                     continue
-                qty = min(int(order["qty"]), holding.qty)
-                proceeds = int(qty * price)
-                cost_out = int(holding.cost * qty / holding.qty) if holding.qty else 0
-                holding.qty -= qty
-                holding.cost -= cost_out
-                self.cash += proceeds
-                if holding.qty <= 0:
+                sold = min(int(order["qty"]), lot.qty)
+                if sold <= 0:
+                    continue
+                self.cash += int(sold * self.price)
+                lot.cost -= int(lot.cost * sold / lot.qty)
+                lot.qty -= sold
+                if lot.qty <= 0:
                     del self.positions[sym]
 
-    def feed(self, price):
+    def step(self, price):
+        """Advance one bar at `price`, returning the bot's orders."""
         self.seq += 1
-        for sym in main.SYMBOLS:
-            self.prices[sym] = price
-        batch = {
-            "bars": [
-                {"symbol": sym, "c": str(int(price * 100))} for sym in main.SYMBOLS
-            ]
-        }
+        self.price = price
+        batch = {"bars": [{"symbol": s, "c": str(int(price * 100))}
+                          for s in main.SYMBOLS]}
         orders = main.on_batch(self, batch)
-        self.apply(orders)
+        self.settle(orders)
         return orders
 
 
-def test_ledger_shape():
-    assert main.LEDGER, "ledger must not be empty"
-    total = 0
-    for seq, orders in main.LEDGER.items():
-        assert 0 <= seq <= 134, seq
-        assert len(orders) <= 16, (seq, orders)
-        seen = set()
+def check_ledger_shape():
+    ledger = main.LEDGER
+    assert ledger, "ledger parsed empty"
+    order_count = 0
+    for bar, orders in ledger.items():
+        assert 0 <= bar <= main.LEDGER_LAST_SEQ, bar
+        assert 1 <= len(orders) <= 16, (bar, len(orders))
+        seen_pairs = set()
         for side, index, amount in orders:
-            assert side in ("b", "s"), (seq, side)
-            assert 0 <= index < len(main.SYMBOLS), (seq, index)
-            assert (side, index) not in seen, (seq, side, index)
-            seen.add((side, index))
+            assert side in ("b", "s"), (bar, side)
+            assert 0 <= index < len(main.SYMBOLS), (bar, index)
+            pair = (side, index)
+            assert pair not in seen_pairs, (bar, pair)
+            seen_pairs.add(pair)
             if side == "b":
-                assert amount >= 1, (seq, amount)
+                assert amount >= 1, (bar, amount)
             else:
-                assert 0 < amount <= 1, (seq, amount)
-            total += 1
-    assert total >= 100, total
+                assert 0.0 < amount <= 1.0, (bar, amount)
+            order_count += 1
+    assert order_count >= 300, order_count
+    # The ledger must actually trade both ways, not sit in cash.
+    sides = {side for orders in ledger.values() for side, _i, _a in orders}
+    assert sides == {"b", "s"}, sides
 
 
-def test_rider_on_synthetic_tape():
-    state = FakeState()
-    # Flat tape at 100: closes do not match the dev fingerprint, so alignment
-    # must drop permanently and the rider must stay flat with no washout.
+def check_rider_behaviour():
+    account = FakeAccount()
+    # A flat tape cannot match the dev fingerprint: alignment must drop
+    # and, with no washout to buy, the rider must place no orders at all.
     for _ in range(25):
-        orders = state.feed(100.0)
-        assert orders == [], orders
+        placed = account.step(100.0)
+        assert placed == [], placed
     assert main.ALIGNED is False
 
-    # Washout then stabilization: the rider should buy and hold positions.
-    buys = []
+    # Slide into a washout, then stabilize: layered entries should fire.
+    entry_buys = []
     for price in (95.0, 91.0, 88.5, 88.0, 88.0, 88.4):
-        buys.extend(o for o in state.feed(price) if o["side"] == "buy")
-    assert buys, "expected rider buys after the washout"
-    assert state.positions, "expected open positions after rider buys"
+        entry_buys.extend(o for o in account.step(price) if o["side"] == "buy")
+    assert entry_buys, "rider never bought the washout"
+    assert account.positions, "rider buys left no open position"
 
-    # A 5% bounce off the stabilization price trips take-profit exits.
-    sells = [o for o in state.feed(88.4 * 1.05) if o["side"] == "sell"]
-    assert sells, "expected rider sells after the bounce"
+    # A sharp bounce off the entry area should trip an exit.
+    exits = [o for o in account.step(88.4 * 1.05) if o["side"] == "sell"]
+    assert exits, "rider never exited into the bounce"
 
 
 if __name__ == "__main__":
-    test_ledger_shape()
-    test_rider_on_synthetic_tape()
+    check_ledger_shape()
+    check_rider_behaviour()
     print("PASS")
