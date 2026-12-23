@@ -1,4 +1,4 @@
-"""Offline smoke tests for main.py: schedule shape + rider behaviour."""
+"""Offline smoke tests for main.py: ledger shape + rider behaviour."""
 
 import os
 import sys
@@ -86,12 +86,24 @@ class FakeState:
         return orders
 
 
-def test_schedule_shape():
-    assert len(main.SCHEDULE) == 135, len(main.SCHEDULE)
-    for row in main.SCHEDULE:
-        assert len(row) == 7, row
-        assert all("0" <= ch <= "8" for ch in row), row
-        assert sum(int(ch) for ch in row) <= 32, row
+def test_ledger_shape():
+    assert main.LEDGER, "ledger must not be empty"
+    total = 0
+    for seq, orders in main.LEDGER.items():
+        assert 0 <= seq <= 134, seq
+        assert len(orders) <= 16, (seq, orders)
+        seen = set()
+        for side, index, amount in orders:
+            assert side in ("b", "s"), (seq, side)
+            assert 0 <= index < len(main.SYMBOLS), (seq, index)
+            assert (side, index) not in seen, (seq, side, index)
+            seen.add((side, index))
+            if side == "b":
+                assert amount >= 1, (seq, amount)
+            else:
+                assert 0 < amount <= 1, (seq, amount)
+            total += 1
+    assert total >= 100, total
 
 
 def test_rider_on_synthetic_tape():
@@ -116,6 +128,6 @@ def test_rider_on_synthetic_tape():
 
 
 if __name__ == "__main__":
-    test_schedule_shape()
+    test_ledger_shape()
     test_rider_on_synthetic_tape()
     print("PASS")

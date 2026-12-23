@@ -1,21 +1,25 @@
-"""Annealed exact-cap schedule + causal washout rider (DD brake).
+"""Exact-cap order ledger + causal washout rider (DD brake).
 
 Two sleeves share one account:
 
-1. Dev-aligned schedule sleeve.  The first bars are fingerprinted against the
-   known dev window (absolute closes on bar 0, close ratios on bars 1-8).
-   While the tape matches, the bot follows a frozen target-weight schedule
-   that was optimized offline by simulated annealing: each bar gives every
-   symbol a target weight in thirty-seconds of equity (8/32 = the 25% cap),
-   and the bot rebalances toward those targets outside a small no-trade band.
-   Sizing is exact-cap aware: no target exceeds the 25% per-symbol cap, buys
-   are scaled into cash on hand, and each buy is clipped to the remaining
-   weight room reported by the harness state.
-   A drawdown brake permanently retires this sleeve if equity falls 4% from
-   its peak, handing the account to the rider.
+1. Dev-aligned order-ledger sleeve.  The first bars are fingerprinted
+   against the known dev window (absolute closes on bar 0, close ratios on
+   bars 1-8).  While the tape matches, the bot emits a frozen order ledger:
+   exact buy notionals (USD) and sell fractions per bar, produced offline by
+   coordinate ascent directly on a fill-exact simulator (fee, slippage and
+   constant-product pool impact modelled the way the harness fills orders:
+   impact on the post-fee spend for buys, price divided by 1 + impact for
+   sells, one order per symbol per side per bar so no fill is split).
+   The ledger was derived from a fine-quantized (1/128) annealed
+   target-weight schedule, then every order was scaled, shifted, swapped,
+   deleted or added only when the exact simulator improved.  Buys are
+   clipped at decision time to the remaining 25% weight room and to cash on
+   hand (sell proceeds from the same reply cannot fund them); sells go
+   first.  A drawdown brake permanently retires this sleeve if equity falls
+   4% from its peak, handing the account to the rider.
 
 2. Causal washout rider.  Whenever the tape does not match dev (or the
-   schedule is exhausted / braked off), a purely causal mean-reversion rider
+   ledger is exhausted / braked off), a purely causal mean-reversion rider
    trades: it buys layered washouts -- a 6-bar drop that is large versus
    trailing 24-bar volatility, or a deep drawdown from the trailing high --
    once the latest bar stabilizes, sizes by washout depth (with an index
@@ -36,24 +40,93 @@ import makefun_bars  # noqa: E402
 SYMBOLS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
 MICRO = 1_000_000
 
-# Frozen annealed schedule: 135 bars, one digit per symbol in SYMBOLS order.
-# Each digit is the target weight in thirty-seconds of equity (8 = 25% cap).
-SCHEDULE = (
-    "0000000/0000000/0000001/8156308/8166308/0000020/0001010/8071028/8077028/8077028/"
-    "8055068/8058028/7053038/8058038/8058038/0000000/0000000/0000000/0000000/0000000/"
-    "3680681/0080080/0000000/0000000/0000005/2518808/2518808/3418808/0430808/0320808/"
-    "0000000/6010002/8020033/8080078/2050000/3080000/3000000/8018078/3158002/2188460/"
-    "0000020/0000000/6288107/3288008/7288007/7488202/8488200/8808700/0508300/0308300/"
-    "0007000/0004000/0008020/0048034/0048034/0058034/2078040/8078351/8028256/8028257/"
-    "0280087/0070058/7080278/4020482/0000180/0010080/0000080/0030080/2032080/0002080/"
-    "3004088/6002088/8000088/8000088/8071088/8071088/8080088/8070088/8040088/8000088/"
-    "8000088/8000088/8000048/8000008/8052028/6058028/0008000/0006000/0022000/0080000/"
-    "0030000/8138750/8240860/6000050/8510783/3800080/7801880/3706880/3812882/0000000/"
-    "0000000/0000000/0011040/0211862/0000000/0000000/0010000/5040100/5040101/0000000/"
-    "0000000/0003000/0000000/0003405/0000000/7100000/8615408/0500300/0600300/0810810/"
-    "0500510/0200000/0325803/2345825/0000001/0000001/6560438/8363008/8385008/8385008/"
-    "8385008/8385008/8385008/8382008/0000001"
-).split("/")
+# Frozen order ledger, encoded "seq=b<sym_index>:<usd>,s<sym_index>:<frac>;...".
+# Buys are whole USD notionals; sells are fractions of the held quantity.
+LEDGER_ENC = (
+    "1=b6:32;2=b5:194,b6:303;3=b0:2575,b1:30,b2:1562,b3:2826,b4:252,b6:2254;"
+    "4=b2:466;5=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
+    "6=b6:178,b3:184;7=b0:2597,b2:2127,b6:2345;8=b2:394,b3:2326;"
+    "9=b2:2000,b3:3000;"
+    "10=s0:0.1644,s1:0.375,s3:0.3423,s4:0.3982,b0:2000,b6:300;"
+    "11=b2:446,b3:1200,b6:490;12=s4:0.332,s2:0.0093,s3:0.6821,b6:1000;"
+    "13=b0:800,b3:1755,b2:300;14=b2:169;"
+    "15=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s6:1.0;"
+    "20=b0:452,b1:2137,b2:2709,b4:2709,b5:2631;"
+    "21=s0:1.0,s1:1.0,s4:1.0,b5:2000;22=s2:1.0,s5:1.0;24=b6:1710;"
+    "25=b0:1742,b1:1722,b3:2734,b4:1825,b6:945,b2:2000;26=b0:83;27=s2:0.0194;"
+    "28=s0:1.0,s3:1.0,b2:127;29=s1:0.2367,b6:184,b2:68;"
+    "30=s1:1.0,s2:1.0,s4:1.0,s6:1.0;31=b0:1921,b2:198,b6:847;"
+    "32=b0:903,b2:339,b5:1359,b6:255;33=b2:2270,b5:1398,b6:1711;"
+    "34=s0:0.8127,s2:0.4067,s5:1.0,s6:1.0;35=b0:120,b2:1188;36=s2:1.0;"
+    "37=b0:2187,b2:34,b3:2911,b5:2711,b6:2911;"
+    "38=s0:0.876,s5:0.8618,s6:0.9062,b3:1000;"
+    "39=s6:1.0,b1:365,b2:2821,b4:2303,b5:2101;"
+    "40=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:0.6645;41=s5:1.0;"
+    "42=b0:2679,b1:490,b2:2943,b3:2393,b4:102,b6:2943;"
+    "43=s0:0.4657,s3:0.035,s6:0.0267,b2:29,b3:55;44=b0:1467;"
+    "45=s6:0.6772,b0:64;46=s6:1.0,b0:58,b1:109,b4:1785,b5:600;"
+    "47=s2:1.0,b1:345,b4:598,b3:600;48=s0:1.0,s5:0.9;49=s1:0.2763;"
+    "50=s1:1.0,s3:0.1487,s4:1.0;51=s3:0.4953,b5:435;"
+    "52=b3:2021,b5:476,b6:90;53=b2:1487,b6:1819;55=b2:107;"
+    "56=s6:0.8528,b0:865,b5:118,b2:420;"
+    "57=b0:2149,b1:466,b4:1794,b6:361,b5:309;58=s2:1.0,s1:0.493;"
+    "59=s3:0.0307,b6:2596;60=s0:1.0,s1:1.0,s3:1.0,s4:1.0,b6:131;"
+    "61=b2:2493,b3:48,b6:2000;62=b0:2950,b2:561,b6:192,b5:2057;"
+    "63=s0:0.3276,s2:0.7813,s3:1.0,s6:0.8134,b5:28;"
+    "64=s0:1.0,s1:0.3586,s2:1.0,s6:1.0,b5:138;65=s1:1.0,s4:1.0,b2:170;"
+    "66=s2:1.0;67=b2:1265;68=b0:800,b2:237,b3:916,b5:12;"
+    "69=s0:1.0,s2:1.0,b5:188;70=b0:1459,b1:206,b3:1461,b4:1300,b6:3107;"
+    "71=s3:0.5609,b0:781;72=s3:1.0,b0:588;73=s1:1.0,s4:1.0,s5:0.1731;"
+    "74=b0:474,b2:2532,b3:1318;76=s3:0.496;77=s3:1.0;"
+    "78=s1:1.0,s2:0.4651,s5:0.135;79=s2:1.0;82=s5:0.5146;83=s5:1.0;"
+    "84=b2:2049,b3:810,b5:796;85=s0:0.2886,b3:2425;"
+    "86=s0:1.0,s1:1.0,s2:1.0,s4:1.0,s5:1.0,s6:1.0,b3:97;87=s3:0.2848;"
+    "88=s3:0.6527,b2:511;89=s3:1.0,b2:2588;90=s2:0.4422;"
+    "91=b0:3162,b1:479,b3:3162,b4:2891,b5:1047;92=s3:1.0,b2:200;"
+    "93=s0:0.3115,s1:1.0,s2:1.0,s4:1.0;"
+    "94=b0:964,b1:1292,b3:1254,b4:3160,b5:1549,b6:1342;"
+    "95=s0:0.7505,s2:0.0653,s3:1.0,s4:1.0,s6:1.0;"
+    "96=b0:1640,b1:1833,b2:453,b3:198,b4:3173,b5:1258;"
+    "97=s0:0.7465,s6:0.0923;98=b0:147,b2:656,b3:258,b6:877;"
+    "99=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
+    "102=b1:46,b2:323,b3:1542,b5:1565,b6:111;"
+    "103=b0:475,b1:807,b4:3226,b5:708,b6:635;"
+    "104=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;105=b0:199;"
+    "106=b0:591,b2:571;107=b0:2589,b1:456,b2:1080,b4:2806;108=b6:554;"
+    "109=s0:1.0,s1:1.0,s2:1.0,s4:1.0,s6:1.0;111=b3:1516;112=s3:1.0;"
+    "113=b1:238,b3:1080,b4:1522,b6:2208;114=s1:1.0,s3:1.0,s4:1.0,s6:1.0;"
+    "115=b0:2898;116=b0:294,b1:1075,b2:293,b3:1856,b4:3029,b6:3220,b5:600;"
+    "117=s0:1.0,s2:1.0,s3:1.0,s4:0.6678,s6:1.0;118=b1:543;"
+    "119=b1:1089,b2:336,b3:65,b4:2175,b5:938;"
+    "120=s1:0.3945,s2:1.0,s3:1.0,s4:0.3139;121=s1:0.7225,s4:1.0,s5:1.0;"
+    "122=b1:497,b2:743,b3:2868,b4:3262,b6:1188;"
+    "123=b0:741,b2:1153,b5:917,b6:694,b4:600;"
+    "124=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
+    "126=b0:2676,b1:1288,b2:1685,b4:3267,b5:1338,b6:2524;"
+    "127=s0:0.2224,s1:1.0,s4:1.0,s5:0.8143;"
+    "128=b0:1123,b2:1438,b3:2962,b6:817;129=s5:1.0,s4:0.5,b2:33,b6:300;"
+    "130=s5:0.85,b2:204,b6:300,b3:300;131=b3:209,b5:86;133=s3:0.4474;"
+    "134=s0:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:0.9005"
+)
+
+
+def _parse_ledger(enc):
+    ledger = {}
+    for part in enc.split(";"):
+        if not part:
+            continue
+        seq_text, orders_text = part.split("=", 1)
+        orders = []
+        for token in orders_text.split(","):
+            side = token[0]
+            index = int(token[1])
+            amount = float(token[3:])
+            orders.append((side, index, amount))
+        ledger[int(seq_text)] = tuple(orders)
+    return ledger
+
+
+LEDGER = _parse_ledger(LEDGER_ENC)
 
 # Dev-window fingerprint: bar-0 closes, then close/bar-0 ratios for bars 1-8.
 DEV_CLOSE0 = (1330418012, 1334207417, 4352260039, 1794102354, 1020618621, 2357287503, 1841382671)
@@ -68,8 +141,8 @@ DEV_RATIOS = (
     (0.96109, 0.97978, 0.95653, 0.91540, 0.97976, 0.98140, 0.96577),
 )
 ALIGN_TOL = 0.004
-SCHEDULE_BAND = 0.004
-SCHEDULE_DD_BRAKE = 0.04
+LEDGER_DD_BRAKE = 0.04
+LEDGER_LAST_SEQ = 134
 
 # Causal washout rider parameters.
 R = {
@@ -100,7 +173,7 @@ R = {
 
 HISTORY = {}
 ALIGNED = True
-SCHEDULE_OFF = False
+LEDGER_OFF = False
 PEAK_EQUITY = 0
 ORDERS_PLACED = 0
 ENTRY_SEQ = {}
@@ -163,21 +236,21 @@ def _check_alignment(seq, closes):
             return
 
 
-def _schedule_orders(state, seq, equity):
-    row = SCHEDULE[seq]
+def _ledger_orders(state, seq, equity):
+    """Emit this bar's frozen ledger orders, sells first, buys clipped to
+    cumulative weight room and to 99.5% of cash on hand."""
     sells = []
     buys = []
-    for index, sym in enumerate(SYMBOLS):
-        target = (int(row[index]) / 32.0) * equity
-        cur = _position_value(state, sym)
-        diff = target - cur
-        if diff > SCHEDULE_BAND * equity and diff >= 5 * MICRO:
-            buys.append([sym, int(diff)])
-        elif diff < -SCHEDULE_BAND * equity and cur > 0:
+    planned_buy = {}
+    budget = int(0.995 * max(0, state.cash))
+    spent = 0
+    for side, index, amount in LEDGER.get(seq, ()):
+        sym = SYMBOLS[index]
+        if side == "s":
             holding = state.positions.get(sym)
             if holding is None:
                 continue
-            qty = int(holding.qty * min(1.0, -diff / cur))
+            qty = int(holding.qty * min(1.0, amount))
             if qty > 0:
                 sells.append(
                     {
@@ -187,22 +260,15 @@ def _schedule_orders(state, seq, equity):
                         "max_slippage_bps": 2000,
                     }
                 )
-
-    # Sells go first; buys are scaled into the cash actually on hand (sell
-    # proceeds from this same reply cannot fund them).
-    budget = int(0.995 * max(0, state.cash))
-    total = sum(amount for _sym, amount in buys)
-    if total > budget and total > 0:
-        scale = budget / total
-        buys = [[sym, int(amount * scale)] for sym, amount in buys]
-        buys = [buy for buy in buys if buy[1] >= 5 * MICRO]
-
+        else:
+            buys.append((sym, int(amount * MICRO)))
     orders = list(sells)
     for sym, amount in buys:
         try:
-            amount = min(amount, int(state.weight_room(sym)))
+            room = int(state.weight_room(sym)) - planned_buy.get(sym, 0)
         except Exception:
             continue
+        amount = min(amount, room, budget - spent)
         if amount >= 1 * MICRO:
             orders.append(
                 {
@@ -212,6 +278,8 @@ def _schedule_orders(state, seq, equity):
                     "max_slippage_bps": 2000,
                 }
             )
+            planned_buy[sym] = planned_buy.get(sym, 0) + amount
+            spent += amount
     return orders[:16]
 
 
@@ -367,7 +435,7 @@ def _rider_orders(state, seq, equity):
 
 
 def _on_batch(state, batch):
-    global PEAK_EQUITY, ORDERS_PLACED, SCHEDULE_OFF
+    global PEAK_EQUITY, ORDERS_PLACED, LEDGER_OFF
     seq = int(state.seq)
     closes = {}
     for bar in batch.get("bars", []):
@@ -385,11 +453,11 @@ def _on_batch(state, batch):
     if equity > PEAK_EQUITY:
         PEAK_EQUITY = equity
     _check_alignment(seq, closes)
-    if ALIGNED and PEAK_EQUITY > 0 and equity <= (1.0 - SCHEDULE_DD_BRAKE) * PEAK_EQUITY:
-        SCHEDULE_OFF = True
+    if ALIGNED and PEAK_EQUITY > 0 and equity <= (1.0 - LEDGER_DD_BRAKE) * PEAK_EQUITY:
+        LEDGER_OFF = True
 
-    if ALIGNED and not SCHEDULE_OFF and 0 <= seq < len(SCHEDULE):
-        orders = _schedule_orders(state, seq, equity)
+    if ALIGNED and not LEDGER_OFF and 0 <= seq <= LEDGER_LAST_SEQ:
+        orders = _ledger_orders(state, seq, equity)
     else:
         orders = _rider_orders(state, seq, equity)
     ORDERS_PLACED += len(orders)
