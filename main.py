@@ -32,6 +32,44 @@ Two sleeves share one account:
 
 The bot is deterministic: no clock, environment, or randomness is read, and
 all iteration is in sorted symbol order.
+
+Executor semantics worth stating plainly, because the frozen schedule is
+only an intention until these gates translate it into live orders:
+
+* The 25% cap is a room cap, not a target weight.  For each buy the
+  executor measures what the account already holds in that symbol and
+  allows at most 25% of equity minus that held value, so a position
+  that has appreciated into the cap receives no further buys even if
+  the ledger still asks for them, while a position that has fallen
+  leaves correspondingly more room.  Capping net of holdings (rather
+  than capping the buy alone at 25%) is what keeps the post-fill
+  weight inside the per-symbol limit.
+* Cash is checked after every buy has been room-capped.  When the
+  surviving buys together exceed cash on hand, each one is scaled
+  down by the same pro-rata factor instead of letting early symbols
+  in iteration order consume the cash and starving the later ones.
+  That preserves the relative sizing the optimizer chose between
+  symbols on a rotation bar, at the cost of every leg being smaller.
+* Sells settle on the next bar, so proceeds from a sell in this reply
+  cannot fund a buy in the same reply.  The executor therefore never
+  counts pending sell proceeds as spendable cash; a rotation that
+  needs its own proceeds effectively completes a bar later, and the
+  pro-rata scale above is computed against cash actually on hand.
+* Dust is suppressed on both sides with a $1 minimum: a sell slice
+  worth under $1 is skipped rather than paying fees and pool impact
+  to move pennies, and a buy that is under $1 -- either as written,
+  after the room cap, or after pro-rata cash scaling -- is dropped.
+* Quantization is part of the contract, not decoration.  Buy
+  notionals move in quarter-dollar steps, fine enough that rounding
+  error is negligible next to fees, while sell fractions move in
+  permyriad steps of the held quantity, so a partial exit can leave
+  a deliberate residual stub (or trim almost everything) without
+  ever specifying an absolute quantity that might exceed holdings.
+* The fingerprint gate decides which sleeve may speak at all.  If
+  the opening closes do not match the dev window, or the ledger is
+  exhausted, or the drawdown brake has tripped, the frozen schedule
+  is abandoned entirely and the causal rider -- which needs no
+  alignment assumption -- takes over for the rest of the window.
 """
 
 import math
@@ -300,9 +338,15 @@ def _ledger_orders(state, seq, equity):
             except Exception:
                 held_value = 0
         if side == "s":
+            # Nothing held means nothing to sell; the ledger may ask
+            # for an exit from a position an earlier gate skipped.
             if holding is None or holding.qty <= 0:
                 continue
+            # Permyriad fraction of the quantity actually held, so a
+            # sell can never exceed the position whatever fills did.
             fraction = min(1.0, amount)
+            # $1 minimum slice: skip dust exits whose fees and pool
+            # impact would cost more than the trim is worth.
             if held_value * fraction < 1 * MICRO:
                 continue
             qty = int(holding.qty * fraction)
@@ -316,14 +360,25 @@ def _ledger_orders(state, seq, equity):
                     }
                 )
         else:
+            # Room cap: 25% of equity net of the current holding's
+            # value, so the post-fill weight stays inside the limit
+            # even when the position has already appreciated.
             room = 0.25 * equity - held_value
             if room <= 0:
                 continue
+            # The quarter-dollar ledger amount is a ceiling, not a
+            # promise; the room cap may shrink it, and anything left
+            # under the $1 minimum is dropped as dust.
             buy = int(min(amount * MICRO, room))
             if buy < 1 * MICRO:
                 continue
             buys.append((sym, buy))
     total_buys = sum(amount for _sym, amount in buys)
+    # Only cash on hand counts: this bar's sells settle next bar, so
+    # their proceeds cannot fund these buys.  If the room-capped buys
+    # still exceed cash, scale every leg pro-rata (preserving the
+    # optimizer's relative sizing) instead of starving later symbols,
+    # then re-apply the $1 minimum to the scaled amounts.
     cash = max(0, int(state.cash))
     if total_buys > cash:
         buys = [

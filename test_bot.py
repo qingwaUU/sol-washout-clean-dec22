@@ -123,6 +123,31 @@ def check_ledger_shape():
     sides = {side for orders in ledger.values() for side, _i, _a in orders}
     assert sides == {"b", "s"}, sides
 
+    # Bar sequence numbers are sane: strictly increasing when sorted,
+    # inside the declared window, and covering most of it rather than
+    # clustering every order into the opening bars.
+    seqs = sorted(ledger)
+    assert seqs == sorted(set(seqs)), seqs[:5]
+    assert 0 <= seqs[0] and seqs[-1] == main.LEDGER_LAST_SEQ, seqs[-1]
+    assert len(seqs) >= 100, len(seqs)
+
+    for bar, orders in ledger.items():
+        # At most one buy and one sell per symbol per bar: a symbol may
+        # rotate (sell and rebuy) but never appears twice on one side,
+        # which would split a fill and walk the pool twice.
+        per_symbol = {}
+        for side, index, _amount in orders:
+            per_symbol.setdefault(index, []).append(side)
+        for index, sym_sides in per_symbol.items():
+            assert len(sym_sides) <= 2, (bar, index, sym_sides)
+            assert sym_sides.count("b") <= 1, (bar, index, sym_sides)
+            assert sym_sides.count("s") <= 1, (bar, index, sym_sides)
+        # Total buy notional per bar stays in a sane band for a
+        # roughly $10k account: positive on buy bars, never so large
+        # that pro-rata cash scaling would have to crush every leg.
+        buy_total = sum(a for s, _i, a in orders if s == "b")
+        assert 0 <= buy_total <= 15_000, (bar, buy_total)
+
 
 def check_rider_behaviour():
     account = FakeAccount()

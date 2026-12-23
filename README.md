@@ -67,6 +67,21 @@ The bot is deterministic: no clock, environment, or randomness is read, and
 iteration order is fixed, so two runs over the same tape place identical
 orders.
 
+A note on executor semantics, since they shape what the schedule actually
+does live. The 25% limit is applied as room net of current holdings, not
+as a cap on the buy alone, so an appreciated position stops receiving
+buys once it reaches the cap. Sell proceeds settle next bar and cannot
+fund same-bar buys, which means a rotation bar can easily ask for more
+cash than the account currently holds. When that happens the buys are
+scaled pro-rata to available cash rather than filled in symbol order:
+pro-rata scaling keeps every leg of the rotation alive in the relative
+proportions the optimizer chose, whereas first-come filling would let
+alphabetically early symbols crowd out the rest and silently turn a
+balanced rotation into a concentrated bet. The $1 minimums on both
+sides (sell slices, and buys before and after scaling) exist for the
+same reason -- dust orders pay fees and pool impact without moving the
+portfolio anywhere useful.
+
 ## Local validation
 
 Against a local replica of the harness (next-bar-open fills, 10 bps fee,
