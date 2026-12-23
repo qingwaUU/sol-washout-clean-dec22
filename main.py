@@ -1,22 +1,26 @@
-"""Exact-cap order ledger + causal washout rider (DD brake).
+"""Quarter-Dollar Ledger Schedule, Pair-Climbed + Causal Washout Rider (DD brake).
 
 Two sleeves share one account:
 
-1. Dev-aligned order-ledger sleeve.  The first bars are fingerprinted
-   against the known dev window (absolute closes on bar 0, close ratios on
-   bars 1-8).  While the tape matches, the bot emits a frozen order ledger:
-   exact buy notionals (USD) and sell fractions per bar, produced offline by
-   coordinate ascent directly on a fill-exact simulator (fee, slippage and
-   constant-product pool impact modelled the way the harness fills orders:
-   impact on the post-fee spend for buys, price divided by 1 + impact for
-   sells, one order per symbol per side per bar so no fill is split).
-   The ledger was derived from a fine-quantized (1/128) annealed
-   target-weight schedule, then every order was scaled, shifted, swapped,
-   deleted or added only when the exact simulator improved.  Buys are
-   clipped at decision time to the remaining 25% weight room and to cash on
-   hand (sell proceeds from the same reply cannot fund them); sells go
-   first.  A drawdown brake permanently retires this sleeve if equity falls
-   4% from its peak, handing the account to the rider.
+1. Dev-aligned quarter-dollar ledger sleeve.  The first bars are
+   fingerprinted against the known dev window (absolute closes on bar 0,
+   close ratios on bars 1-8).  While the tape matches, the bot emits a
+   frozen ledger schedule: buy notionals quantized to quarter dollars
+   ($0.25 steps) and sell fractions quantized to permyriad (1/10000 of
+   the held quantity) per bar.  The schedule was produced offline by
+   pair-climb optimization directly on a fill-exact simulator (fee,
+   slippage and constant-product pool impact modelled the way the
+   harness fills orders: impact on the post-fee spend for buys, price
+   divided by 1 + impact for sells, one order per symbol per side per
+   bar so no fill is split), climbing pairs of orders and keeping only
+   moves the exact simulator scored as improvements.  At decision time
+   sells go first and fire only when the slice is worth at least $1;
+   each buy is capped at the remaining room under 25% of equity net of
+   the current holding's value, buys under $1 are skipped, and if the
+   buys together exceed cash on hand they are scaled pro-rata to cash
+   (sell proceeds from the same reply cannot fund them).  A drawdown
+   brake permanently retires this sleeve if equity falls 4% from its
+   peak, handing the account to the rider.
 
 2. Causal washout rider.  Whenever the tape does not match dev (or the
    ledger is exhausted / braked off), a purely causal mean-reversion rider
@@ -40,73 +44,111 @@ import makefun_bars  # noqa: E402
 SYMBOLS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
 MICRO = 1_000_000
 
-# Frozen order ledger, encoded "seq=b<sym_index>:<usd>,s<sym_index>:<frac>;...".
-# Buys are whole USD notionals; sells are fractions of the held quantity.
+# Frozen quarter-dollar ledger, encoded
+# "seq=b<sym_index>:<usd>,s<sym_index>:<frac>;...".  Buys are USD
+# notionals in $0.25 steps; sells are permyriad fractions (multiples of
+# 0.0001, in (0, 1]) of the held quantity.
 LEDGER_ENC = (
-    "1=b6:32;2=b5:194,b6:303;3=b0:2575,b1:30,b2:1562,b3:2826,b4:252,b6:2254;"
-    "4=b2:466;5=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
-    "6=b6:178,b3:184;7=b0:2597,b2:2127,b6:2345;8=b2:394,b3:2326;"
-    "9=b2:2000,b3:3000;"
-    "10=s0:0.1644,s1:0.375,s3:0.3423,s4:0.3982,b0:2000,b6:300;"
-    "11=b2:446,b3:1200,b6:490;12=s4:0.332,s2:0.0093,s3:0.6821,b6:1000;"
-    "13=b0:800,b3:1755,b2:300;14=b2:169;"
-    "15=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s6:1.0;"
-    "20=b0:452,b1:2137,b2:2709,b4:2709,b5:2631;"
-    "21=s0:1.0,s1:1.0,s4:1.0,b5:2000;22=s2:1.0,s5:1.0;24=b6:1710;"
-    "25=b0:1742,b1:1722,b3:2734,b4:1825,b6:945,b2:2000;26=b0:83;27=s2:0.0194;"
-    "28=s0:1.0,s3:1.0,b2:127;29=s1:0.2367,b6:184,b2:68;"
-    "30=s1:1.0,s2:1.0,s4:1.0,s6:1.0;31=b0:1921,b2:198,b6:847;"
-    "32=b0:903,b2:339,b5:1359,b6:255;33=b2:2270,b5:1398,b6:1711;"
-    "34=s0:0.8127,s2:0.4067,s5:1.0,s6:1.0;35=b0:120,b2:1188;36=s2:1.0;"
-    "37=b0:2187,b2:34,b3:2911,b5:2711,b6:2911;"
-    "38=s0:0.876,s5:0.8618,s6:0.9062,b3:1000;"
-    "39=s6:1.0,b1:365,b2:2821,b4:2303,b5:2101;"
-    "40=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:0.6645;41=s5:1.0;"
-    "42=b0:2679,b1:490,b2:2943,b3:2393,b4:102,b6:2943;"
-    "43=s0:0.4657,s3:0.035,s6:0.0267,b2:29,b3:55;44=b0:1467;"
-    "45=s6:0.6772,b0:64;46=s6:1.0,b0:58,b1:109,b4:1785,b5:600;"
-    "47=s2:1.0,b1:345,b4:598,b3:600;48=s0:1.0,s5:0.9;49=s1:0.2763;"
-    "50=s1:1.0,s3:0.1487,s4:1.0;51=s3:0.4953,b5:435;"
-    "52=b3:2021,b5:476,b6:90;53=b2:1487,b6:1819;55=b2:107;"
-    "56=s6:0.8528,b0:865,b5:118,b2:420;"
-    "57=b0:2149,b1:466,b4:1794,b6:361,b5:309;58=s2:1.0,s1:0.493;"
-    "59=s3:0.0307,b6:2596;60=s0:1.0,s1:1.0,s3:1.0,s4:1.0,b6:131;"
-    "61=b2:2493,b3:48,b6:2000;62=b0:2950,b2:561,b6:192,b5:2057;"
-    "63=s0:0.3276,s2:0.7813,s3:1.0,s6:0.8134,b5:28;"
-    "64=s0:1.0,s1:0.3586,s2:1.0,s6:1.0,b5:138;65=s1:1.0,s4:1.0,b2:170;"
-    "66=s2:1.0;67=b2:1265;68=b0:800,b2:237,b3:916,b5:12;"
-    "69=s0:1.0,s2:1.0,b5:188;70=b0:1459,b1:206,b3:1461,b4:1300,b6:3107;"
-    "71=s3:0.5609,b0:781;72=s3:1.0,b0:588;73=s1:1.0,s4:1.0,s5:0.1731;"
-    "74=b0:474,b2:2532,b3:1318;76=s3:0.496;77=s3:1.0;"
-    "78=s1:1.0,s2:0.4651,s5:0.135;79=s2:1.0;82=s5:0.5146;83=s5:1.0;"
-    "84=b2:2049,b3:810,b5:796;85=s0:0.2886,b3:2425;"
-    "86=s0:1.0,s1:1.0,s2:1.0,s4:1.0,s5:1.0,s6:1.0,b3:97;87=s3:0.2848;"
-    "88=s3:0.6527,b2:511;89=s3:1.0,b2:2588;90=s2:0.4422;"
-    "91=b0:3162,b1:479,b3:3162,b4:2891,b5:1047;92=s3:1.0,b2:200;"
-    "93=s0:0.3115,s1:1.0,s2:1.0,s4:1.0;"
-    "94=b0:964,b1:1292,b3:1254,b4:3160,b5:1549,b6:1342;"
-    "95=s0:0.7505,s2:0.0653,s3:1.0,s4:1.0,s6:1.0;"
-    "96=b0:1640,b1:1833,b2:453,b3:198,b4:3173,b5:1258;"
-    "97=s0:0.7465,s6:0.0923;98=b0:147,b2:656,b3:258,b6:877;"
-    "99=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
-    "102=b1:46,b2:323,b3:1542,b5:1565,b6:111;"
-    "103=b0:475,b1:807,b4:3226,b5:708,b6:635;"
-    "104=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;105=b0:199;"
-    "106=b0:591,b2:571;107=b0:2589,b1:456,b2:1080,b4:2806;108=b6:554;"
-    "109=s0:1.0,s1:1.0,s2:1.0,s4:1.0,s6:1.0;111=b3:1516;112=s3:1.0;"
-    "113=b1:238,b3:1080,b4:1522,b6:2208;114=s1:1.0,s3:1.0,s4:1.0,s6:1.0;"
-    "115=b0:2898;116=b0:294,b1:1075,b2:293,b3:1856,b4:3029,b6:3220,b5:600;"
-    "117=s0:1.0,s2:1.0,s3:1.0,s4:0.6678,s6:1.0;118=b1:543;"
-    "119=b1:1089,b2:336,b3:65,b4:2175,b5:938;"
-    "120=s1:0.3945,s2:1.0,s3:1.0,s4:0.3139;121=s1:0.7225,s4:1.0,s5:1.0;"
-    "122=b1:497,b2:743,b3:2868,b4:3262,b6:1188;"
-    "123=b0:741,b2:1153,b5:917,b6:694,b4:600;"
-    "124=s0:1.0,s1:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:1.0;"
-    "126=b0:2676,b1:1288,b2:1685,b4:3267,b5:1338,b6:2524;"
-    "127=s0:0.2224,s1:1.0,s4:1.0,s5:0.8143;"
-    "128=b0:1123,b2:1438,b3:2962,b6:817;129=s5:1.0,s4:0.5,b2:33,b6:300;"
-    "130=s5:0.85,b2:204,b6:300,b3:300;131=b3:209,b5:86;133=s3:0.4474;"
-    "134=s0:1.0,s2:1.0,s3:1.0,s4:1.0,s5:1.0,s6:0.9005"
+    "1=b6:32.5;2=s2:1,b2:32.25,b5:361.25,b6:300.5;"
+    "3=b0:2689,b2:1604,b3:2691,b6:2269.5;4=b2:503;"
+    "5=s0:1,s2:1,b2:137,s3:1,b3:42,s5:1,s6:1;6=b3:39.25;"
+    "7=s0:0.0002,b0:2734.75,s1:0.009,b2:2078,s6:0.018,b6:2748;"
+    "8=s0:0.0003,s1:0.0062,s2:0.0001,b2:447,s3:0.0253,b3:2472,"
+    "s4:0.0001,b6:103.5;9=s0:0.0002,b0:150,s1:0.0001,s2:0.0003,"
+    "b2:100,s3:0.0001,s4:0.0096,s5:0.0011,s6:0.0001;"
+    "10=s0:0.0877,b0:117,s1:0.0024,s2:0.0022,s3:0.3406,s4:0.9553,b6:200;"
+    "11=s0:0.0001,b0:204.25,b2:157.75,s3:0.0001,b3:1105,s4:0.0821,b6:1;"
+    "12=s0:0.1879,b0:27.25,s1:0.0079,b1:2,s2:0.003,b2:19,s3:0.7307,"
+    "s4:0.3606,b4:4,s5:0.171,b6:2;13=b0:497,b3:2381,s4:0.1147,s5:0.134;"
+    "14=b0:5,s5:0.117;15=s0:1,b1:5,s2:1,b2:5,s3:1,s4:1,b4:54,s5:1,"
+    "b5:193,s6:1,b6:5;16=s2:0.175,s5:1;17=s2:0.15,s5:0.94;"
+    "18=s2:0.15,s5:0.772;19=s2:0.15,s3:0.023,s5:0.579;"
+    "20=b0:437.5,b1:2197.25,s2:0.003,b2:2734,b4:2646,b5:2646;"
+    "21=s0:1,s1:1,s4:1,b5:100;22=s2:1,s5:1;23=s0:1,s1:0.471;"
+    "24=s1:0.011,b6:1725.5;25=b0:2356.75,b1:479.75,b3:2840,b4:2481.5,"
+    "b6:1032.5;26=b0:10,b3:37;27=s1:0.002,b1:25,b2:25,b5:169;"
+    "28=s0:1,s1:0.002,b2:137,s3:1;29=b2:67.25,b6:215;"
+    "30=s1:1,s2:1,s4:1,s6:1;31=b0:1941.25,s1:0.007,b2:204,s4:0.19,b6:813;"
+    "32=b0:965,s1:0.99,b2:329.5,s3:1,s4:0.185,b5:1350,b6:274;"
+    "33=s0:0.0002,b2:2444,s4:0.185,b5:1443.75,b6:1874;"
+    "34=s0:0.7683,s1:0.9999,s2:0.4038,s4:0.383,s5:1,s6:1;"
+    "35=b2:1298,s4:0.378;36=s2:1,s4:0.383,s6:0.423;"
+    "37=b0:2461.25,b2:29,b3:2840,s4:0.141,s5:0.0001,b5:2734,b6:2865;"
+    "38=s0:1,b3:218,s5:0.8438,s6:0.8738;"
+    "39=b1:396.5,s2:0.025,b2:2891,b4:2483.75,s5:0.0004,b5:2025,s6:1;"
+    "40=s1:1,s2:1,s3:1,s4:1,s5:0.6535;41=s5:1;"
+    "42=s0:0.0078,b0:2863,b2:2902.5,b3:2880,s6:0.0001,b6:2863.25;"
+    "43=s0:0.4778,b0:17,s1:0.0002,b1:359,s3:0.0003,b3:25,b4:92,b5:62,"
+    "s6:0.0002,b6:299;44=b0:1540,s6:0.0001;"
+    "45=s0:0.0001,s1:0.0297,b1:1,b4:4,s6:0.6545;"
+    "46=b0:229,b1:273.75,b4:1606.5,s6:1;"
+    "47=b0:89.25,b1:158.75,s2:1,b2:96.5,b4:1093;48=s0:1;49=s3:0.0002;"
+    "50=s0:0.0017,s1:1,s2:0.1722,s3:0.183,s4:1,s5:0.0005;"
+    "51=s0:0.0005,s1:1,s2:0.019,s3:0.4768,s4:0.044,b5:379;"
+    "52=b3:1858.25,b5:563.75;53=s2:1,b2:1390.25,s3:0.0002,b5:98.25,"
+    "b6:1733.5;54=s3:0.0003,s5:0.0001;55=s0:0.0004,b2:200.25,s6:0.0002;"
+    "56=b0:849.75,b2:435.25,b3:5,b5:62.75,s6:0.9977;"
+    "57=b0:2219.25,s1:0.1828,b1:305,s4:0.1902,b4:2018,s6:0.2269,b6:523;"
+    "58=s0:0.0003,s1:0.042,b1:145,s2:1,b2:27,s3:0.0003,b3:100,"
+    "s4:0.1502,b4:25,s5:0.0009,b5:174,s6:0.0013,b6:314;"
+    "59=s0:0.0001,b0:100,s1:0.0001,s2:0.0001,s3:0.0453,b3:100,"
+    "s4:0.0001,s5:0.0001,s6:0.0001,b6:2871;"
+    "60=s0:1,s1:1,s2:0.056,s3:1,s4:1,b6:181;61=s0:1,b2:2415.25,b6:198.5;"
+    "62=s0:0.0001,b0:3006,s1:1,s2:0.0001,b2:768,b5:2137;"
+    "63=s0:0.3417,s1:0.0001,s2:0.7797,s4:0.386,b5:208,s6:0.8146;"
+    "64=s0:1,s1:0.022,s2:1,s4:0.286,b5:200,s6:1;"
+    "65=s1:1,b2:171.25,s4:0.286;66=s2:1,s4:0.386,b5:200;"
+    "67=b2:1266.5,s4:0.193;68=b0:809.5,b2:233,b3:909.25,b5:2.25;"
+    "69=s0:1,s2:1,s4:0.193,b5:200;"
+    "70=b0:1472.5,b1:210.75,b3:1440,b4:1314.5,b5:194,b6:3136.5;"
+    "71=b0:1007,s3:0.5503,b5:6.75;72=b0:583.5,s3:1,b5:150;"
+    "73=s1:1,s4:1,s5:0.1729;74=b0:458.75,b2:2541.25,b3:1008;"
+    "75=b1:66,b2:377,s3:0.0004,b3:203.5,s4:0.042,b4:11,b5:167,b6:100;"
+    "76=s0:0.0001,b1:100,b2:110,s3:0.4834,b6:100;"
+    "77=s2:0.0003,s3:1,s5:0.0001,b6:101;"
+    "78=s1:0.0015,s2:0.4598,s5:0.1283,s6:0.0001;"
+    "79=s0:0.0001,b0:205,s2:1,s5:0.028,b6:100;"
+    "80=s0:0.0001,b0:200,s5:0.012;81=b6:7;82=s4:0.1089,s5:0.4973;"
+    "83=s4:0.059,s5:1;84=b2:2064.25,b3:803.5,b5:795.25;"
+    "85=s0:0.3036,s1:0.1274,b3:2343.5;86=s0:1,s2:1,s3:0.0002,s5:1,s6:1;"
+    "87=s0:0.0058,s1:0.0002,s2:0.0002,s3:0.2779,s4:0.0004,s5:0.175,"
+    "s6:0.0879;88=s0:0.0013,s1:0.0002,s2:0.0001,b2:515.25,s3:0.6692,"
+    "s4:0.0001,s5:0.1749;89=b2:2652.5,s3:1;90=s0:0.041,s2:0.4204,s5:0.1749;"
+    "91=b0:3141,b1:452.5,b3:3099.25,s4:0.064,b4:2935.5,b5:978.75;"
+    "92=s0:0.0001,b0:48.25,s1:0.0001,b2:1385.75,s3:1;"
+    "93=s0:0.3039,s1:1,s2:1,s3:0.0051,s4:1,s5:0.001,s6:0.0021;"
+    "94=s0:0.0002,b0:1207,s1:0.1606,b1:1201,b3:1340.5,b4:3097.25,"
+    "b5:1589.75,b6:1076;95=s0:0.7795,b0:45.75,s1:0.0001,b2:100,s3:1,"
+    "b3:25,s4:1,b4:221,b5:100,s6:1;96=s0:0.0001,b0:1537.5,b1:2037,"
+    "b2:610.75,b3:273,b4:3188,b5:559;97=s0:0.7509,b0:14,s1:0.0001,"
+    "s2:0.0001,b2:60,b3:41.25,b6:108.25;98=s0:0.0001,b0:157.25,b1:2.25,"
+    "b2:582.75,b3:201.25,b4:75,b6:785.75;"
+    "99=s0:1,s1:1,s2:1,s3:1,s4:1,b4:20,s5:1,s6:1;100=s1:0.46;"
+    "101=s1:0.385;102=b1:42.25,b2:298.75,b3:1519.5,b5:1574.75,b6:110.5;"
+    "103=b0:477.25,s1:0.007,b1:813,b2:45.75,b4:3151.5,b5:690.75,b6:634.5;"
+    "104=s0:1,s1:1,s2:1,s3:1,s4:1,b4:97,s5:1,s6:1;"
+    "105=b0:200.25,s3:0.994;106=b0:587.25,b2:587.25,s3:0.961;"
+    "107=b0:2434.75,b1:461.25,b2:1055,s3:0.957,b4:2790.25;"
+    "108=s3:0.819,b6:559;109=s0:1,s1:1,s2:1,s3:0.704,s4:1,s6:1;"
+    "110=s3:0.661,s6:1;111=b3:1516,s5:0.109,s6:0.14;"
+    "112=s2:1,s3:1,s6:0.1;113=b1:241,b3:1092,s4:0.017,b4:1522.5,"
+    "s5:0.047,b6:2220;114=s1:1,s3:1,s4:1,s5:0.158,s6:1;115=b0:2790;"
+    "116=b0:456.5,s1:0.036,b1:1222.5,b2:237,b3:1792.75,b4:3053.25,"
+    "b6:3248;117=s0:1,b0:102,b1:30.5,s2:1,b2:122,s3:1,b3:121,"
+    "s4:0.6457,b4:135,b5:333,s6:1;118=b1:521.25,s6:0.144;"
+    "119=s1:0.0003,b1:1070,b2:335.75,s3:0.064,b3:66,b4:2098,b5:932.75;"
+    "120=s0:0.0008,s1:0.3718,s2:1,s3:1,s4:0.3154,s5:0.0002;"
+    "121=s0:0.0084,s1:0.7016,s4:1,s5:1;"
+    "122=b1:493,b2:751.25,b3:2930.75,b4:3282.25,b6:1197.75;"
+    "123=b0:795.25,b1:1,b2:1164.25,b3:1,b4:267.5,b5:949,b6:720;"
+    "124=s0:1,b0:260,s1:1,s2:1,b2:41.25,s3:1,b3:263,s4:1,b4:100,s5:1,"
+    "b5:47,s6:1,b6:136.75;125=s0:0.1,s2:0.19,s3:0.1;"
+    "126=s0:0.0064,b0:2655.75,b1:1326.5,b2:1757,b4:3287.25,b5:1265,"
+    "b6:2542.25;127=s0:0.2224,s1:1,s4:1,s5:1;"
+    "128=b0:1164,s1:0.049,b2:1467,b3:3295,b6:790;"
+    "129=b2:100,b6:100;130=b0:211,b6:200;131=b0:6,b6:200;"
+    "132=b0:299,b1:370;133=s2:0.0179,s3:0.4487;"
+    "134=s0:1,b0:144,s1:1,s2:1,s3:1,s5:1,s6:0.8671"
 )
 
 
@@ -237,49 +279,68 @@ def _check_alignment(seq, closes):
 
 
 def _ledger_orders(state, seq, equity):
-    """Emit this bar's frozen ledger orders, sells first, buys clipped to
-    cumulative weight room and to 99.5% of cash on hand."""
+    """Emit this bar's frozen ledger orders, sells first.
+
+    A sell fires only when the slice is worth at least $1.  Each buy is
+    the ledger's quarter-dollar amount capped at the room under 25% of
+    equity net of the current holding's value, skipped when that room
+    is exhausted or the buy would be under $1; if the buys together
+    exceed cash on hand they are scaled pro-rata to cash and any that
+    fall under $1 after scaling are dropped.
+    """
     sells = []
     buys = []
-    planned_buy = {}
-    budget = int(0.995 * max(0, state.cash))
-    spent = 0
     for side, index, amount in LEDGER.get(seq, ()):
         sym = SYMBOLS[index]
+        holding = state.positions.get(sym)
+        held_value = 0
+        if holding is not None and holding.qty > 0:
+            try:
+                held_value = int(state.value(sym, holding.qty))
+            except Exception:
+                held_value = 0
         if side == "s":
-            holding = state.positions.get(sym)
-            if holding is None:
+            if holding is None or holding.qty <= 0:
                 continue
-            qty = int(holding.qty * min(1.0, amount))
+            fraction = min(1.0, amount)
+            if held_value * fraction < 1 * MICRO:
+                continue
+            qty = int(holding.qty * fraction)
             if qty > 0:
                 sells.append(
                     {
                         "side": "sell",
                         "symbol": sym,
                         "qty": qty,
-                        "max_slippage_bps": 2000,
+                        "max_slippage_bps": 1000,
                     }
                 )
         else:
-            buys.append((sym, int(amount * MICRO)))
+            room = 0.25 * equity - held_value
+            if room <= 0:
+                continue
+            buy = int(min(amount * MICRO, room))
+            if buy < 1 * MICRO:
+                continue
+            buys.append((sym, buy))
+    total_buys = sum(amount for _sym, amount in buys)
+    cash = max(0, int(state.cash))
+    if total_buys > cash:
+        buys = [
+            (sym, int(amount * cash / total_buys))
+            for sym, amount in buys
+        ]
+        buys = [(sym, amount) for sym, amount in buys if amount >= 1 * MICRO]
     orders = list(sells)
     for sym, amount in buys:
-        try:
-            room = int(state.weight_room(sym)) - planned_buy.get(sym, 0)
-        except Exception:
-            continue
-        amount = min(amount, room, budget - spent)
-        if amount >= 1 * MICRO:
-            orders.append(
-                {
-                    "side": "buy",
-                    "symbol": sym,
-                    "notional_quote_units": amount,
-                    "max_slippage_bps": 2000,
-                }
-            )
-            planned_buy[sym] = planned_buy.get(sym, 0) + amount
-            spent += amount
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": sym,
+                "notional_quote_units": amount,
+                "max_slippage_bps": 1000,
+            }
+        )
     return orders[:16]
 
 

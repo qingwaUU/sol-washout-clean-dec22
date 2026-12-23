@@ -1,7 +1,8 @@
-"""Smoke checks for the ledger bot, runnable offline with plain python3.
+"""Smoke checks for the quarter-dollar ledger bot, runnable offline.
 
-Two things are verified without any harness: the frozen ledger is well
-formed (bounded bars, one order per symbol per side, sane amounts), and
+Two things are verified without any harness: the frozen quarter-dollar
+ledger is well formed (bounded bars, one order per symbol per side,
+buy amounts in $0.25 steps, sell fractions permyriad in (0, 1]), and
 the causal rider stays flat on a flat tape, buys a stabilized washout,
 and exits into a bounce.  A tiny fake account stands in for the harness
 state object; prices are shared across symbols to keep the tape simple.
@@ -106,9 +107,16 @@ def check_ledger_shape():
             assert pair not in seen_pairs, (bar, pair)
             seen_pairs.add(pair)
             if side == "b":
+                # Quarter-dollar buys: at least $1, in $0.25 steps.
                 assert amount >= 1, (bar, amount)
+                assert abs(amount * 4 - round(amount * 4)) < 1e-9, (bar, amount)
             else:
+                # Permyriad sell fractions, in (0, 1].
                 assert 0.0 < amount <= 1.0, (bar, amount)
+                assert abs(amount * 10000 - round(amount * 10000)) < 1e-6, (
+                    bar,
+                    amount,
+                )
             order_count += 1
     assert order_count >= 300, order_count
     # The ledger must actually trade both ways, not sit in cash.
